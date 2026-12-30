@@ -28,6 +28,23 @@ def stored_session_cwd(session_id: str) -> str:
         return ""
 
 
+def session_project_folder(session_id: str) -> str:
+    """Primary folder of the project the session is assigned to. ``hermes chat -c <title> --create-if-missing``
+    stores no cwd, so for those sessions the project is the only durable link to a workstream."""
+    if not session_id:
+        return ""
+    try:
+        from hermes_cli.projects_db import active_project_primary_path
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        uri = (home / "state.db").as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            row = conn.execute("SELECT project_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return active_project_primary_path(home, row[0]) or "" if row else ""
+    except Exception:
+        return ""
+
+
 def current_cwd(session_id: str = "") -> str:
     """Stored session cwd, then the in-process session contextvar."""
     cwd = stored_session_cwd(session_id)

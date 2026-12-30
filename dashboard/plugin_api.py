@@ -1,3 +1,8 @@
+"""Dashboard routes for the Workstreams plugin.
+
+The route module is remounted from disk on plugin reload; the companion package
+modules are reloaded alongside it via the root package's module-cache eviction.
+"""
 from __future__ import annotations
 
 import sys
@@ -9,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hermes_workstreams import core, links
+from hermes_workstreams import closeout, core, links, prompts, suggest
 
 router = APIRouter()
 
@@ -64,6 +69,8 @@ def get_focus(body: dict) -> dict:
             links.clear_link(session_id)  # already moved (e.g. via the sidebar)
         elif pending:
             payload["pendingLink"] = {"slug": pending["slug"], "cwd": pending["cwd"]}
+        if payload.get("workstream"):
+            payload["closeout"] = closeout.status_for_session(session_id)
     return payload
 
 
@@ -126,3 +133,86 @@ def toggle_focus_task(body: dict) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _payload(workstream)
+
+
+@router.post("/closeout/start")
+def start_closeout(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    session_id = body.get("sessionId")
+    profile = body.get("profile") if isinstance(body.get("profile"), str) else ""
+    try:
+        return closeout.start(str(session_id or ""), profile=profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/closeout/work")
+def closeout_work(body: dict) -> dict:
+    return closeout.work()
+
+
+@router.post("/closeout/dispatched")
+def closeout_dispatched(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    try:
+        return closeout.dispatched(str(body.get("sourceId") or ""), str(body.get("jobId") or ""),
+                                   str(body.get("harvestStoredId") or ""),
+                                   str(body.get("harvestRuntimeId") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/closeout/turn-done")
+def closeout_turn_done(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    return closeout.turn_done(str(body.get("sourceId") or ""), str(body.get("jobId") or ""))
+
+
+@router.post("/closeout/failed")
+def closeout_failed(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    return closeout.failed(str(body.get("sourceId") or ""), str(body.get("jobId") or ""),
+                           str(body.get("error") or "closeout failed"))
+
+
+@router.post("/closeout/archive")
+def closeout_archive(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    try:
+        return closeout.archive_job(str(body.get("sourceId") or ""), str(body.get("jobId") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"archive failed: {exc}") from exc
+
+
+@router.post("/suggest/prompt")
+def suggest_prompt(body: dict) -> dict:
+    workstream = _resolve(body)
+    if workstream is None:
+        raise HTTPException(status_code=404, detail="No workstream for this session")
+    try:
+        suggest.commit_handed_over(workstream, suggest.handed_over_path(workstream))
+        prompt = suggest.render_prompt(workstream)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"prompt": prompt, "workstreamPath": str(workstream), "slug": workstream.name,
+            "model": closeout.read_models().get("suggest")}
+
+
+@router.get("/models")
+def get_models() -> dict:
+    return {"models": closeout.read_models(), "files": prompts.step_files()}
+
+
+@router.post("/models")
+def save_models(body: dict) -> dict:
+    try:
+        return {"models": closeout.set_models(body)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -16,6 +16,27 @@ with a short, always-visible **FOCUS.md** beside the chat.
 - **Agent linking**: the `workstream_link` tool creates a workstream (folder, starter `FOCUS.md`,
   Project) or picks an existing one; right after that turn, Desktop moves the chat into the
   project — the same operation as the sidebar's **Move to project**. No clicks needed.
+- **Close out & archive** (panel button): a separate chat turns the finished chat into a session file
+  (`harvest/<date>-<title>.md`, committed by that chat) and cards (`harvest/snippets/*.txt`, left
+  uncommitted so git shows them as pending). A card holds either the calls that work for one goal, or one
+  lasting rule the user stated: the exact words, what the agent had done before, what changed after, and a
+  reference that reopens the exchange. When the chat writes a verified signal file, the plugin
+  archives both the source chat and the closeout chat. A harvest run any other way (for example by
+  a subagent) writes no signal, so its source session is not archived.
+- **Suggest edits** (panel button): opens a chat that reads up to 40 pending cards (git shows them as
+  untracked or modified; a committed card is handled), checks its leads against the source and
+  suggests doc or skill edits. User rules come first: subagents read the repo docs in full for related
+  reasons, limits and definitions, each rule gets a result (add, replace, covered but missed, covered, task
+  only), and the chat asks when a missing reason or condition would change the rule. It is told to change nothing until you reply; answers are
+  recorded in `harvest/advice-log.md`. At the end it writes the names of the cards it finished to a
+  scratch file; the next run commits those cards and deletes the file. No state file is kept.
+- **Prune round**: after 3 review rounds (counted from commit subjects) the next scheduled run sends
+  `prompts/suggest-prune.md` instead: read-only subagents look for stale, duplicate or contradicted
+  text to move to an archive. Pending cards wait for the following round.
+- **Scheduled Suggest edits**: `scripts/suggest_edits_cron.py` lets a Hermes cron job deliver the same
+  suggestions to the Inbox. It skips the run, at no model cost, until 10 cards are pending.
+- **Prompts are files** in `prompts/`. Settings → Plugins → Workstreams links the ones each step
+  uses, next to that step's model. Edits to them apply to the next run.
 - **Bundled skill** `hermes-workstreams:workstream-focus` tells the agent when to link and how to
   keep `FOCUS.md` short (≈12 lines / 100 words — the panel flags overruns).
 
@@ -72,7 +93,7 @@ data folder. The plugin makes no network requests.
 
 ```bash
 npm ci && npm run build && npm test                       # editor, merge, link-safety tests
-<hermes>/venv/bin/python -m unittest discover -s tests    # backend tests
+PYTHONPATH=.:<hermes> <hermes>/venv/bin/python -m unittest discover -s tests   # backend tests
 hermes plugins validate .
 ```
 

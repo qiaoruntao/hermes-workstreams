@@ -1,7 +1,20 @@
 // Workstream side panel: the focused session's FOCUS.md in a TipTap editor, kept in sync with disk.
 // Source for desktop/plugin.js (built by scripts/build.mjs; react and the SDK stay external).
-import { Codicon, host, useQuery, useQueryClient, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useReducer, useRef } from 'react'
+import {
+  Button,
+  Codicon,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  ListRow,
+  ModelCatalogMenu,
+  ModelMenuCloseContext,
+  host,
+  useQuery,
+  useQueryClient,
+  useValue,
+} from '@hermes/plugin-sdk'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { createFocusEditor, mergeFocus, normalizeMarkdown, toMarkdown } from './focus-editor.js'
 import { classifyLink } from './links.js'
@@ -266,10 +279,258 @@ function startLinkWorker(ctx) {
   ctx.onEvent('message.complete', () => void setTimeout(tick, 300))
 }
 
+const CLOSEOUT_SOURCE = 'plugin:hermes-workstreams'
+const CLOSEOUT_ACTIVE = new Set(['requested', 'dispatching', 'dispatched', 'verified', 'archiving'])
+const CLOSEOUT_RETRY = new Set(['failed', 'needs_review'])
+const CLOSEOUT_LABELS = {
+  requested: 'Closeout queued…',
+  dispatching: 'Starting closeout…',
+  dispatched: 'Closeout running…',
+  verified: 'Closeout verified — archiving…',
+  archiving: 'Archiving sessions…',
+  archived: 'Archived',
+  needs_review: 'Closeout needs review — not archived',
+  failed: 'Closeout failed',
+}
+
+/**
+ * Background closeout worker (plugin-level, not tied to the pane): claims work from
+ * our backend and performs the gateway RPCs (create/prompt/archive) on the live socket.
+ * Signal verification and state live in the Python backend; no signal means no archive.
+ */
+function startCloseoutWorker(ctx) {
+  let running = false
+  const observing = new Map()
+  const seenBusy = new Set()
+
+  const turnDone = async (entry) => {
+    if (!entry) return
+    try {
+      await ctx.rest('/closeout/turn-done', { method: 'POST', body: { sourceId: entry.sourceId, jobId: entry.jobId } })
+    } catch (_) { /* backend retries state on next poll */ }
+  }
+
+  const watchEvent = (event) => {
+    const sid = event?.session_id
+    if (!sid) return
+    const entry = observing.get(sid)
+    if (entry) void turnDone(entry)
+  }
+  ctx.onEvent('message.complete', watchEvent)
+  ctx.onEvent('error', watchEvent)
+
+  const dispatchJob = async (job) => {
+    const profile = job.profile || host.state.profile?.get?.() || ''
+    const params = {
+      cwd: job.workstreamPath,
+      cwd_explicit: true,
+      source: CLOSEOUT_SOURCE,
+      cols: 96,
+      title: `Closeout harvest: ${(job.sourceTitle || job.sourceId || '').slice(0, 60)}`,
+      idempotency_key: `hermes-workstreams-closeout-${job.jobId}`,
+    }
+    if (profile) params.profile = profile
+    if (job.model?.model) {
+      params.model = job.model.model
+      if (job.model.provider) params.provider = job.model.provider
+    }
+    try {
+      let created
+      try {
+        created = await host.request('session.create', params)
+      } catch (err) {
+        // Native-dial canonical clients validate the create field whitelist before the RPC;
+        // fall back without the backend-only key when this host rejects it.
+        if (params.idempotency_key && /idempotency_key|explicit session options|unknown field|extra inputs/i.test(String(err?.message || err))) {
+          const { idempotency_key: _omit, ...fallback } = params
+          created = await host.request('session.create', fallback)
+        } else {
+          throw err
+        }
+      }
+      const harvestStoredId = created?.stored_session_id
+      const harvestRuntimeId = created?.session_id
+      if (!harvestStoredId || !harvestRuntimeId) throw new Error('session.create returned no session ids')
+      const { prompt } = await ctx.rest('/closeout/dispatched', {
+        method: 'POST',
+        body: { sourceId: job.sourceId, jobId: job.jobId, harvestStoredId, harvestRuntimeId },
+      })
+      await host.request('prompt.submit', {
+        session_id: harvestRuntimeId,
+        text: prompt,
+      })
+    } catch (err) {
+      await ctx.rest('/closeout/failed', {
+        method: 'POST',
+        body: { sourceId: job.sourceId, jobId: job.jobId, error: String(err?.message || err || 'closeout dispatch failed') },
+      }).catch(() => {})
+    }
+  }
+
+  const archiveJob = async (job) => {
+    try {
+      await ctx.rest('/closeout/archive', { method: 'POST', body: { sourceId: job.sourceId, jobId: job.jobId } })
+      const focused = host.state.focusedStoredSessionId?.get?.()
+      if (focused === job.sourceStoredId && typeof host.newChat === 'function') {
+        await host.newChat(job.profile || undefined).catch(() => {})
+      }
+      host.notify({ kind: 'success', message: `Closeout archived: ${job.sourceTitle || job.sourceId}` })
+    } catch (err) {
+      // Leave the backend job in archiving so the next poll retries idempotently.
+      host.notify({ kind: 'warning', message: `Closeout archive failed: ${String(err?.message || err)}` })
+    }
+  }
+
+  const tick = async () => {
+    if (running) return
+    running = true
+    try {
+      // Fallback completion detection when the event was missed (e.g. reconnect/reload):
+      // busy -> idle without a signal must still surface needs_review.
+      try {
+        const busy = host.state.busyBySession?.get?.() || {}
+        for (const [runtimeId, entry] of observing) {
+          if (busy[runtimeId]) {
+            seenBusy.add(runtimeId)
+          } else if (seenBusy.has(runtimeId)) {
+            seenBusy.delete(runtimeId)
+            void turnDone(entry)
+          }
+        }
+      } catch (_) { /* state unavailable in some host builds */ }
+
+      const payload = await ctx.rest('/closeout/work', { method: 'POST', body: {} })
+      observing.clear()
+      for (const entry of payload?.observing || []) {
+        observing.set(entry.harvestRuntimeId, entry)
+      }
+      for (const job of payload?.archive || []) {
+        await archiveJob(job)
+      }
+      for (const job of payload?.dispatch || []) {
+        await dispatchJob(job)
+      }
+    } catch (_) { /* backend not ready; next tick */ }
+    finally { running = false }
+  }
+  ctx.setInterval(tick, 1500)
+}
+
+const modelLabel = (choice) => choice ? `${choice.provider}: ${choice.model}` : 'Inherit active chat model'
+
+const STEPS = [
+  { id: 'harvest', title: 'Close out', description: 'Turns one finished chat into cards. A low-cost model is enough.' },
+  { id: 'suggest', title: 'Suggest edits', description: 'Reads the newest cards and suggests doc or skill edits. Use a strong model.' },
+]
+
+function ModelPicker({ choice, onSave }) {
+  const [open, setOpen] = useState(false)
+  const controller = {
+    allowSpeed: false,
+    current: { effort: '', fast: false, model: choice?.model || '', provider: choice?.provider || '' },
+    presetFor: () => ({}),
+    applyPreset: () => {},
+    setOptions: () => {},
+    select: (model, provider) => {
+      setOpen(false)
+      onSave({ provider, model })
+    },
+  }
+  return jsxs('div', {
+    className: 'flex items-center gap-1',
+    children: [
+      jsxs(DropdownMenu, {
+        open,
+        onOpenChange: setOpen,
+        children: [
+          jsx(DropdownMenuTrigger, {
+            asChild: true,
+            children: jsx(Button, { type: 'button', variant: 'outline', children: modelLabel(choice) }),
+          }),
+          jsx(DropdownMenuContent, {
+            align: 'end',
+            className: 'w-72 p-0',
+            children: jsx(ModelMenuCloseContext.Provider, {
+              value: () => setOpen(false),
+              children: jsx(ModelCatalogMenu, { controller }),
+            }),
+          }),
+        ],
+      }),
+      choice ? jsx(Button, {
+        type: 'button', variant: 'ghost', title: 'Use active chat model',
+        onClick: () => onSave(null), children: 'Clear',
+      }) : null,
+    ],
+  })
+}
+
+/** Settings ▸ Plugins ▸ Workstreams: per step, its model and the exact prompt files it uses. */
+function WorkstreamSettingsPage({ ctx }) {
+  const [settings, setSettings] = useState({ models: {}, files: {} })
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let dead = false
+    ctx.rest('/models')
+      .then((res) => { if (!dead) setSettings({ models: res?.models || {}, files: res?.files || {} }) })
+      .catch((err) => { if (!dead) setError(String(err?.message || err || 'could not load settings')) })
+    return () => { dead = true }
+  }, [ctx])
+
+  const saveModel = async (step, choice) => {
+    try {
+      const res = await ctx.rest('/models', { method: 'POST', body: { [step]: choice } })
+      setSettings((current) => ({ ...current, models: res?.models || {} }))
+      setError('')
+    } catch (err) {
+      setError(String(err?.message || err || 'could not save model'))
+    }
+  }
+
+  const promptLinks = (files) => jsxs('span', {
+    className: 'flex flex-wrap gap-x-3',
+    children: ['Prompt:', ...files.map((file) => jsx('button', {
+      type: 'button', className: 'underline underline-offset-2', title: file.path,
+      onClick: () => void ctx.os.openExternal(file.path), children: file.label,
+    }, file.path))],
+  })
+
+  return jsxs('div', {
+    children: [
+      ...STEPS.map((step) => jsx(ListRow, {
+        title: step.title,
+        description: jsxs('span', { children: [step.description, promptLinks(settings.files[step.id] || [])] }),
+        action: jsx(ModelPicker, {
+          choice: settings.models[step.id], onSave: (choice) => void saveModel(step.id, choice),
+        }),
+      }, step.id)),
+      error ? jsx('div', { className: 'text-xs text-[var(--ui-accent)]', children: error }) : null,
+    ],
+  })
+}
+
+/** Opens a normal chat that suggests edits; the user answers in that chat. */
+async function openSuggestChat(ctx, sessionId, cwd) {
+  const { prompt, workstreamPath, slug, model } = await ctx.rest('/suggest/prompt', { method: 'POST', body: { sessionId, cwd } })
+  const profile = host.state.profile?.get?.() || ''
+  const params = { cwd: workstreamPath, cwd_explicit: true, source: 'desktop', cols: 96, title: `Suggest edits: ${slug}` }
+  if (profile) params.profile = profile
+  if (model) Object.assign(params, model)
+  const created = await host.request('session.create', params)
+  if (!created?.session_id || !created?.stored_session_id) throw new Error('session.create returned no session ids')
+  await host.request('prompt.submit', { session_id: created.session_id, text: prompt })
+  await host.openSession(created.stored_session_id, profile ? { profile } : {})
+}
+
 function WorkstreamPane({ ctx }) {
   const cwd = useValue(host.state.cwd)
   const sessionId = useValue(host.state.focusedStoredSessionId)
   useValue(host.state.busyBySession)
+  const [closeoutBusy, setCloseoutBusy] = useState(false)
+  const [closeoutError, setCloseoutError] = useState('')
+  const [suggestBusy, setSuggestBusy] = useState(false)
+  const [suggestError, setSuggestError] = useState('')
   const queryClient = useQueryClient()
   const queryKey = ['hermes-workstreams', sessionId, cwd]
   const query = useQuery({
@@ -290,6 +551,42 @@ function WorkstreamPane({ ctx }) {
   }
   const { workstream, focus } = data
   const project = workstream.project || {}
+  const closeout = data.closeout || null
+  const closeoutStatus = closeout?.status || ''
+  const closeoutWorking = closeoutBusy || CLOSEOUT_ACTIVE.has(closeoutStatus)
+  const closeoutDisabled = !sessionId || closeoutWorking || closeoutStatus === 'archived'
+  const closeoutLabel = closeoutBusy ? 'Starting…'
+    : CLOSEOUT_ACTIVE.has(closeoutStatus) ? (CLOSEOUT_LABELS[closeoutStatus] || 'Closing out…')
+    : closeoutStatus === 'archived' ? 'Archived'
+    : CLOSEOUT_RETRY.has(closeoutStatus) ? 'Retry closeout & archive'
+    : 'Close out & archive'
+  const startCloseout = async () => {
+    if (!sessionId || closeoutDisabled) return
+    setCloseoutBusy(true)
+    setCloseoutError('')
+    try {
+      await ctx.rest('/closeout/start', {
+        method: 'POST',
+        body: { sessionId, profile: host.state.profile?.get?.() || '' },
+      })
+      await query.refetch()
+    } catch (err) {
+      setCloseoutError(String(err?.message || err || 'could not start closeout'))
+    } finally {
+      setCloseoutBusy(false)
+    }
+  }
+  const suggestEdits = async () => {
+    setSuggestBusy(true)
+    setSuggestError('')
+    try {
+      await openSuggestChat(ctx, sessionId, cwd)
+    } catch (err) {
+      setSuggestError(String(err?.message || err || 'could not start suggest edits'))
+    } finally {
+      setSuggestBusy(false)
+    }
+  }
   const onSynced = (next) => queryClient.setQueryData(queryKey, next)
 
   const header = jsxs('div', {
@@ -311,9 +608,38 @@ function WorkstreamPane({ ctx }) {
       ] }),
     ],
   })
+  const actionError = suggestError || closeoutError || closeout?.error || ''
+  const actionButton = 'w-fit rounded border border-[var(--ui-stroke-secondary)] px-1.5 py-0.5 text-[var(--ui-text-secondary)] hover:bg-[var(--ui-fill-secondary)] disabled:opacity-50'
+  const actionBar = jsxs('div', {
+    className: 'mb-2 flex flex-col gap-0.5 px-1 text-xs',
+    children: [
+      jsxs('div', { className: 'flex flex-wrap gap-1', children: [
+        jsx('button', {
+          type: 'button',
+          disabled: closeoutDisabled,
+          title: 'Harvest this chat, verify, then archive it and the closeout chat',
+          className: actionButton,
+          onClick: () => void startCloseout(),
+          children: closeoutLabel,
+        }),
+        jsx('button', {
+          type: 'button',
+          disabled: suggestBusy,
+          title: 'Open a chat that suggests doc or skill edits from the newest cards',
+          className: actionButton,
+          onClick: () => void suggestEdits(),
+          children: suggestBusy ? 'Opening…' : 'Suggest edits',
+        }),
+      ] }),
+      actionError ? jsx('span', {
+        className: 'text-[var(--ui-accent)]', title: actionError, children: actionError,
+      }) : null,
+    ],
+  })
   return jsxs('div', { className: 'h-full overflow-auto p-2', children: [
     jsx('style', { children: STYLE }),
     header,
+    actionBar,
     focus.exists
       ? jsx(FocusEditor, { key: workstream.path, ctx, sessionId, cwd, focus, onSynced })
       : message('FOCUS.md is missing.'),
@@ -332,5 +658,13 @@ export default {
       render: () => jsx(WorkstreamPane, { ctx }),
     })
     startLinkWorker(ctx)
+    startCloseoutWorker(ctx)
+    ctx.registerSettingsPage?.({
+      id: 'workstreams',
+      title: 'Workstreams',
+      icon: 'target',
+      order: 60,
+      render: () => jsx(WorkstreamSettingsPage, { ctx }),
+    })
   },
 }

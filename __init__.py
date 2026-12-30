@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# The plugin loader evicts this package's own module tree on reload; the top-level
+# ``hermes_workstreams`` modules imported below live outside that tree, so drop them
+# explicitly or a live plugin reload keeps serving the previous code.
+for _name in list(sys.modules):
+    if _name == "hermes_workstreams" or _name.startswith("hermes_workstreams."):
+        sys.modules.pop(_name, None)
+
 from hermes_workstreams import tool as link_tool
 from hermes_workstreams.inject import FocusInjector
 
